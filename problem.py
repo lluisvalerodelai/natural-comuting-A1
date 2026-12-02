@@ -1,17 +1,21 @@
 """
 requirements:
-    pip install flappy-bird-gymnasium pillow
+    pip install flappy-bird-gymnasium pillow ioh matplotlib
 """
 
 import argparse
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 import csv
 from functools import partial
 from importlib.metadata import version
 from inspect import Parameter, signature
-import io
+from math import isclose
+from shutil import copyfileobj
 from itertools import product
+from types import SimpleNamespace
+from tempfile import TemporaryDirectory
 import json
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -23,7 +27,7 @@ from PIL import Image
 
 # All study settings and defaults in a dict
 parameters = {
-    "lidar_counts": (5, 25, 100),
+    "lidar_counts": (5, 12, 25, 100),
     "gaps": (100, 150, 200),
     "focal_setting": ("lidar25", 150),
     "controllers": 16,  # 16 alternative controllers that take flap or idle actions
@@ -71,6 +75,7 @@ class GymProblem:
         *,
         frames=None,
         watch=False,
+        record_frame_rewards=True,
     ):
         self.env_name = env_name  # game name
         self.pipe_gap = pipe_gap
@@ -100,7 +105,7 @@ class GymProblem:
         self.n_variables = self.state_size * self.n_outputs
 
         self.M = np.zeros((self.state_size, self.n_outputs))
-        self.rewards = []
+        self.rewards = [] if record_frame_rewards else None
 
         if watch:
             pygame.display.init()
@@ -177,14 +182,18 @@ class GymProblem:
                 screen = pygame.display.set_mode((width, height))
                 pygame.display.set_caption(caption)
 
-            self.rewards = []
+            if self.rewards is not None:
+                self.rewards = []
+            steps = 0
             total_reward = 0.0
 
             while True:
                 action = int(np.argmax(self.M.T @ observation))
                 observation, reward, terminated, truncated, info = env.step(action)
                 total_reward += reward
-                self.rewards.append(reward)
+                steps += 1
+                if self.rewards is not None:
+                    self.rewards.append(reward)
 
                 observation = self.process_observation(observation)
 
@@ -218,7 +227,7 @@ class GymProblem:
                 seed=seed,
                 reward=total_reward,
                 pipes=int(info["score"]),
-                steps=len(self.rewards),
+                steps=steps,
                 capped=truncated and not terminated,
             )
 
@@ -478,16 +487,34 @@ def for_study(observation, gap, frames, watch=False):
     Convert a study label (i.e. lidar25) into constructor arguments
     """
 
+    settings = dict(
+        pipe_gap=gap, frames=frames, watch=watch, record_frame_rewards=False
+    )
     if observation == "features":
-        return GymProblem(use_lidar=False, pipe_gap=gap, frames=frames, watch=watch)
+        return GymProblem(use_lidar=False, **settings)
 
     count = observation.removeprefix("lidar")
     if count == observation or not count.isdigit() or not 1 <= int(count) <= 180:
         raise ValueError("Use features or lidarN with N between 1 and 180")
 
-    return GymProblem(
-        use_lidar=True, n_lidar=int(count), pipe_gap=gap, frames=frames, watch=watch
+    return GymProblem(use_lidar=True, n_lidar=int(count), **settings)
+
+
+def ioh_problem_id(observation, gap):
+    ray_count = (
+        0 if observation == "features" else int(observation.removeprefix("lidar"))
     )
+    return 1000 * ray_count + gap
+
+
+def ioh_attributes(seed, budget, layouts, frames):
+    protocol = dict(
+        base_seed=seed,
+        candidate_budget=budget,
+        training_layouts=layouts,
+        frame_cap=frames,
+    )
+    return {key: str(value) for key, value in protocol.items() if value is not None}
 
 
 def run_trial(
@@ -503,16 +530,18 @@ def run_trial(
     frames=parameters["frames"],
     seed=parameters["seed"],
     watch=False,
+    ioh_root=None,
+    epoch_size=parameters["controllers"],
 ):
     """
     "Train" an optimizer on one task, evaluate the winner on unseen layouts
     """
 
-    if min(run, budget, layouts, held_out_layouts, frames, gap) < 1:
+    if min(run, budget, layouts, held_out_layouts, frames, gap, epoch_size) < 1:
         raise ValueError("Invalid settings")
 
     baseline, search, overrides = parameters["algorithms"][method]
-    options = {**overrides, **(options {})}
+    options = {**overrides, **(options or {})}
 
     optimizer, layout_stream = np.random.SeedSequence([seed, run]).spawn(2)
     rng = np.random.default_rng(optimizer)
@@ -527,15 +556,14 @@ def run_trial(
     problem = for_study(observation, gap, frames, watch)
     rewards = []
     candidates = []
-    best_score = -np.inf
-    best_weights = None
+    progress = SimpleNamespace(epoch=0)
 
     def evaluate(weights):
-        nonlocal best_score, best_weights
+        progress.epoch = len(rewards) // epoch_size
         caption = f"{method} | candidate {len(rewards) + 1}/{budget}"
 
-        if rewards:
-            caption += f" | best {best_score}"
+        if watch and rewards:
+            caption += f" | best {max(rewards)}"
         score = float(
             np.mean(
                 [
@@ -547,14 +575,51 @@ def run_trial(
         rewards.append(score)
         candidates.append(weights.tolist())
 
-        if score > best_score:
-            best_score = score
-            best_weights = weights.copy()
-
         return score
 
     try:
-        search(evaluate, problem.n_variables, budget, rng, **options)
+        import ioh
+
+        task_name = f"{observation}-gap{gap}"
+        objective = ioh.wrap_problem(
+            evaluate,
+            name=task_name,
+            dimension=problem.n_variables,
+            instance=run,
+            optimization_type=ioh.OptimizationType.MAX,
+            lb=-1.0,
+            ub=1.0,
+        )
+        objective.set_id(ioh_problem_id(observation, gap))
+
+        with ExitStack() as cleanup:
+            if ioh_root is not None:
+                parent = Path(ioh_root) / task_name / method
+                parent.mkdir(parents=True, exist_ok=True)
+                logger = ioh.logger.Analyzer(
+                    root=str(parent),
+                    folder_name=f"run-{run:03d}",
+                    algorithm_name=method,
+                    algorithm_info=f"Mean reward over {len(train)} training layouts",
+                    triggers=[ioh.logger.trigger.ALWAYS],
+                    additional_properties=[ioh.logger.property.RAWYBEST],
+                    store_positions=True,
+                )
+                cleanup.callback(logger.close)
+                logger.set_experiment_attributes(
+                    ioh_attributes(seed, budget, len(train), frames)
+                )
+                logger.watch(progress, "epoch")
+                objective.attach_logger(logger)
+                cleanup.callback(objective.detach_logger)
+
+            search(objective, problem.n_variables, budget, rng, **options)
+            if objective.state.evaluations != budget:
+                raise RuntimeError(
+                    f"{method} used {objective.state.evaluations} of {budget} evaluations"
+                )
+            best_weights = objective.state.current_best.x.copy()
+
         held_out = [
             problem.play_episode(
                 best_weights,
@@ -654,7 +719,7 @@ def run_study(args):
 
     tasks = []
     for observation, gap, label in conditions:
-        baseline, search, i = parameters["algorithms"][label]
+        baseline, search, _ = parameters["algorithms"][label]
         options = {}
 
         if baseline != "RS":
@@ -671,7 +736,7 @@ def run_study(args):
         raise ValueError(f"{output} already exists. Choose a new --output directory.")
     output.mkdir(parents=True)
 
-    packages = ("flappy-bird-gymnasium", "gymnasium", "numpy", "pygame")
+    packages = ("flappy-bird-gymnasium", "gymnasium", "numpy", "pygame", "ioh")
     defaults = {
         method: {
             name: param.default
@@ -705,7 +770,7 @@ def run_study(args):
     partial_path = output / "trials.partial"
 
     print(
-        f"{len(tasks)} trials x {budget} cnadidates x {args.layouts} training layouts; {args.held_out_layouts} held-out layouts per final controller",
+        f"{len(tasks)} trials x {budget} candidates x {args.layouts} training layouts; {args.held_out_layouts} held-out layouts per final controller",
         flush=True,
     )
 
@@ -713,9 +778,14 @@ def run_study(args):
         partial_path.open("x", encoding="utf-8") as stream,
         ProcessPoolExecutor(args.workers) as pool,
     ):
-        worker = partial(run_trial, **protocol)
-        results = pool.map(worker, methods, observations, gaps, run_numbers, options)
+        worker = partial(
+            run_trial,
+            ioh_root=output / "ioh-live",
+            epoch_size=args.controllers,
+            **protocol,
+        )
         methods, observations, gaps, run_numbers, options = zip(*tasks)
+        results = pool.map(worker, methods, observations, gaps, run_numbers, options)
         for i, trial in enumerate(results, start=1):
             record = dict(epoch_size=args.controllers, **trial)
             print(json.dumps(record, allow_nan=False), file=stream, flush=True)
@@ -737,68 +807,143 @@ def load_trials(directory):
             yield json.loads(line)
 
 
-def write_ioh_group(archive, problem_id, name, algorithm, trials):
+def write_ioh_group(archive, problem_id, name, algorithm, trials, attributes=None):
     """
-    Write an IOHAnalyzer compatible ddataset
-    JSON description and a DAT table of training scores
-
-    Each function: observation/gap pair
-    Dimension: No. of weights
-    Run: Own block of candidate evaluations in the DAT table
+    Rebuild missing or legacy IOH traces from recorded trials.
 
     IOHAnalyzer reads the files to draw fixed-budget and fixed-target plots
     """
+    import ioh
 
-    dimension = trials[0]["dimension"]
-
-    prefix = f"IOHprofiler_f{problem_id}_{name}"
-    data_path = f"data_f{problem_id}/{prefix}_DIM{dimension}.dat"
-    trace = io.StringIO()
-    run_metadata = []
-    attributes = ["evaluations", "raw_y"]
-    if "candidates" in trials[0]:
-        attributes.extend(["epoch", *(f"x{i}" for i in range(dimension))])
-
-    for trial in trials:
-        scores = trial["scores"]
-        trace.write(" ".join(attributes) + "\n")
-        for evaluation, score in enumerate(scores, 1):
-            row = [evaluation, score]
-            if "candidates" in trial:
-                index = evaluation - 1
-                row.extend([index // trial["epoch_size"], *trial["candidates"][index]])
-
-            trace.write(" ".join(map(str, row)) + "\n")
-
-        best_reward = max(scores)
-
-        first_best_evaluation = scores.index(best_reward) + 1
-        run_metadata.append(
-            dict(
-                instance=trial["run"],
-                evals=len(scores),
-                best=dict(
-                    evals=first_best_evaluation, y=best_reward, x=trial["weights"]
-                ),
-            )
-        )
-
-    metadata = dict(
-        version="0.3.5",
-        suite="FlappyBird",
-        function_id=problem_id,
-        function_name=name,
-        maximization=True,
-        algorithm=dict(name=algorithm, info=""),
-        attributes=attributes,
-        scenarios=[dict(dimension=dimension, path=data_path, runs=run_metadata)],
+    row = SimpleNamespace(reward=0.0, epoch=0)
+    problem = ioh.wrap_problem(
+        lambda _: row.reward,
+        name=name,
+        dimension=trials[0]["dimension"],
+        optimization_type=ioh.OptimizationType.MAX,
+        lb=-1.0,
+        ub=1.0,
     )
+    problem.set_id(problem_id)
+    positions = "candidates" in trials[0]
 
-    archive.writestr(f"{algorithm}/{prefix}.json", json.dumps(metadata))
-    archive.writestr(f"{algorithm}/{data_path}", trace.getvalue())
+    with TemporaryDirectory() as tmp:
+        logger = ioh.logger.Analyzer(
+            root=tmp,
+            folder_name=algorithm if positions else f"{algorithm}-scores-only",
+            algorithm_name=algorithm,
+            algorithm_info="",
+            triggers=[ioh.logger.trigger.ALWAYS],
+            additional_properties=[ioh.logger.property.RAWYBEST],
+            store_positions=positions,
+        )
+        try:
+            logger.set_experiment_attributes(attributes or {})
+            if hasattr(logger, "full_precision"):
+                logger.full_precision = True
+            has_epoch = all("epoch_size" in trial for trial in trials)
+            if has_epoch:
+                logger.watch(row, "epoch")
+
+            for trial in trials:
+                problem.set_instance(trial["run"])
+                problem.attach_logger(logger)
+                for i, score in enumerate(trial["scores"]):
+                    row.reward = score
+                    if has_epoch:
+                        row.epoch = i // trial["epoch_size"]
+                    if positions:
+                        weights = trial["candidates"][i]
+                    else:
+                        # Position logging is disabled for scores-only trials.
+                        weights = trial["weights"]
+                    problem(weights)
+                problem.detach_logger()
+                problem.reset()
+        finally:
+            logger.close()
+        for path in sorted(Path(tmp).rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(tmp))
 
 
-# Boilerplate helpers and functions that support with exporting, data reading etc.
+def read_live_ioh_trace(root, trial, attributes):
+    """Return a complete native trace for this trial, or fall back to reconstruction."""
+    if "candidates" not in trial or "epoch_size" not in trial:
+        return ()
+    observation, gap = trial["observation"], trial["gap"]
+    name = f"{observation}-gap{gap}"
+    fid = ioh_problem_id(observation, gap)
+    dimension = trial["dimension"]
+    folder = root / name / trial["algorithm"] / f"run-{trial['run']:03d}"
+    stem = f"f{fid}_{name}"
+    metadata = folder / f"IOHprofiler_{stem}.json"
+    relative_data = Path(f"data_{stem}") / f"IOHprofiler_f{fid}_DIM{dimension}.dat"
+    data = folder / relative_data
+    try:
+        info = json.loads(metadata.read_bytes())
+        (scenario,) = info["scenarios"]
+        (run,) = scenario["runs"]
+        recorded = {
+            k: v
+            for entry in info.get("experiment_attributes", [])
+            for k, v in entry.items()
+        }
+        if (
+            info["function_id"] != fid
+            or info["function_name"] != name
+            or info["algorithm"]["name"] != trial["algorithm"]
+            or info["maximization"] is not True
+            or info["attributes"] != ["evaluations", "raw_y", "raw_y_best", "epoch"]
+            or scenario["dimension"] != dimension
+            or scenario["path"] != relative_data.as_posix()
+            or run["instance"] != trial["run"]
+            or run["evals"] != len(trial["scores"])
+            or not attributes.items() <= recorded.items()
+            or run["best"]["x"] != trial["weights"]
+            or not isclose(run["best"]["y"], max(trial["scores"]), abs_tol=1e-9)
+        ):
+            return ()
+
+        with data.open("rb") as stream:
+            columns = stream.readline().split()
+            expected = [b"evaluations", b"raw_y", b"raw_y_best", b"epoch"]
+            expected.extend(f"x{i}".encode() for i in range(dimension))
+            if columns != expected:
+                return ()
+            best = -float("inf")
+            for index, (line, score) in enumerate(
+                zip(stream, trial["scores"], strict=True)
+            ):
+                fields = line.split()
+                best = max(best, score)
+                if (
+                    len(fields) != len(columns)
+                    or int(fields[0]) != index + 1
+                    or not isclose(float(fields[1]), score, abs_tol=1e-9)
+                    or not isclose(float(fields[2]), best, abs_tol=1e-9)
+                    or float(fields[3]) != index // trial["epoch_size"]
+                    or not line.endswith(b"\n")
+                ):
+                    return ()
+    except (OSError, KeyError, ValueError, TypeError, AttributeError):
+        return ()
+    return info, data
+
+
+def package_ioh_group(archive, algorithm, traces):
+    """Keep IOH's native DAT blocks intact and index their runs in the same order."""
+    info, _ = traces[0]
+    scenario = info["scenarios"][0]
+    runs = [item["scenarios"][0]["runs"][0] for item, _ in traces]
+    scenario["runs"] = runs
+    data_member = Path(algorithm) / scenario["path"]
+    with archive.open(data_member.as_posix(), "w", force_zip64=True) as target:
+        for _, data in traces:
+            with data.open("rb") as source:
+                copyfileobj(source, target)
+    metadata_name = f"IOHprofiler_f{info['function_id']}_{info['function_name']}.json"
+    archive.writestr(f"{algorithm}/{metadata_name}", json.dumps(info, indent=2))
 
 
 def export_data(directory):
@@ -808,78 +953,100 @@ def export_data(directory):
     """
 
     keys = ("problem", "dimension", "algorithm", "run")
-    trial_offsets = defaultdict(list)
-    pending = directory / "ioh.zip.partial"
+    groups = defaultdict(list)
+    live_root = directory / "ioh-live"
+    settings_file = directory / "settings.json"
+    settings = json.loads(settings_file.read_bytes()) if settings_file.exists() else {}
+    attributes = ioh_attributes(
+        settings.get("seed"),
+        settings.get("budget"),
+        settings.get("layouts", settings.get("train_episodes")),
+        settings.get("frames", settings.get("max_steps")),
+    )
 
-    with (
-        (directory / "trials.jsonl").open("rb") as source,
-        (directory / "evaluations.csv").open(
-            "w", newline="", encoding="utf-8"
-        ) as search,
-        (directory / "held-out.csv").open("w", newline="", encoding="utf-8") as test,
-        ZipFile(pending, "w", ZIP_DEFLATED) as archive,
-    ):
-        evaluations, episodes = csv.writer(search), csv.writer(test)
-        evaluations.writerow((*keys, "evaluation", "epoch", "reward", "best_reward"))
-        episodes.writerow((*keys, "seed", "reward", "pipes", "steps", "capped"))
-        offset = 0
-
-        for line in source:
-            trial = json.loads(line)
-
-            observation, gap, algorithm = (
-                trial["observation"],
-                trial["gap"],
-                trial["algorithm"],
+    with TemporaryDirectory(dir=directory) as staging:
+        with (
+            (directory / "trials.jsonl").open("rb") as source,
+            (Path(staging) / "evaluations.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as search,
+            (Path(staging) / "held-out.csv").open(
+                "w", newline="", encoding="utf-8"
+            ) as test,
+            ZipFile(Path(staging) / "ioh.zip", "w", ZIP_DEFLATED) as archive,
+        ):
+            evaluations, episodes = csv.writer(search), csv.writer(test)
+            evaluations.writerow(
+                (*keys, "evaluation", "epoch", "reward", "best_reward")
             )
-            trial_offsets[observation, gap, algorithm].append(offset)
-            offset += len(line)
+            episodes.writerow((*keys, "seed", "reward", "pipes", "steps", "capped"))
+            offset = 0
 
-            key = (
-                f"{observation}-gap{gap}",
-                trial["dimension"],
-                algorithm,
-                trial["run"],
-            )
-            best = -float("inf")
+            for line in source:
+                trial = json.loads(line)
 
-            for i, reward in enumerate(trial["scores"], 1):
-                best = max(best, reward)
-                epoch = (
-                    (i - 1) // trial["epoch_size"] if "epoch_size" in trial else None
+                observation, gap, algorithm = (
+                    trial["observation"],
+                    trial["gap"],
+                    trial["algorithm"],
                 )
-                evaluations.writerow((*key, i, epoch, reward, best))
+                group = (observation, gap, algorithm, "candidates" in trial)
+                groups[group].append(
+                    (offset, read_live_ioh_trace(live_root, trial, attributes))
+                )
+                offset += len(line)
 
-            for ep in trial["held_out"]:
-                episodes.writerow(
-                    (
-                        *key,
-                        ep["seed"],
-                        ep["reward"],
-                        ep["pipes"],
-                        ep["steps"],
-                        ep["capped"],
+                key = (
+                    f"{observation}-gap{gap}",
+                    trial["dimension"],
+                    algorithm,
+                    trial["run"],
+                )
+                best = -float("inf")
+
+                for i, reward in enumerate(trial["scores"], 1):
+                    best = max(best, reward)
+                    epoch = (
+                        (i - 1) // trial["epoch_size"]
+                        if "epoch_size" in trial
+                        else None
                     )
+                    evaluations.writerow((*key, i, epoch, reward, best))
+
+                for ep in trial["held_out"]:
+                    episodes.writerow(
+                        (
+                            *key,
+                            ep["seed"],
+                            ep["reward"],
+                            ep["pipes"],
+                            ep["steps"],
+                            ep["capped"],
+                        )
+                    )
+
+            for (observation, gap, algorithm, _), entries in groups.items():
+                traces = [trace for _, trace in entries]
+                if all(traces):
+                    package_ioh_group(archive, algorithm, traces)
+                    continue
+
+                trials = []
+                for offset, _ in entries:
+                    source.seek(offset)
+                    trials.append(json.loads(source.readline()))
+
+                write_ioh_group(
+                    archive,
+                    ioh_problem_id(observation, gap),
+                    f"{observation}-gap{gap}",
+                    algorithm,
+                    trials,
+                    attributes,
                 )
 
-        for (observation, gap, algorithm), offsets in trial_offsets.items():
-            trials = []
-            for offset in offsets:
-                source.seek(offset)
-                trials.append(json.loads(source.readline()))
-
-            ray_count = (
-                0
-                if observation == "features"
-                else int(observation.removeprefix("lidar"))
-            )
-
-            function_id = 1000 * ray_count + gap
-
-            write_ioh_group(
-                archive, function_id, f"{observation}-gap{gap}", algorithm, trials
-            )
-    pending.replace(directory / "ioh.zip")
+        for filename in ("evaluations.csv", "held-out.csv", "ioh.zip"):
+            (Path(staging) / filename).replace(directory / filename)
 
 
 def replay_episodes(trial, *, training, epochs, episode):
@@ -1042,7 +1209,7 @@ def make_figures(summary, folder):
     """
     Draws training progres, held-out reward and pipes across same baseline task
     """
-    import matplotlib.pyplot as plt 
+    import matplotlib.pyplot as plt
 
     observations = sorted(
         {obs for obs, _, _ in summary},
@@ -1245,7 +1412,11 @@ def main():
         default=parameters["observations"],
     )
     run.add_argument(
-        "--gap", type=int, nargs="+", choices=parameters["gaps"], default=parameters["gaps"]
+        "--gap",
+        type=int,
+        nargs="+",
+        choices=parameters["gaps"],
+        default=parameters["gaps"],
     )
     run.add_argument("--controllers", type=int, default=parameters["controllers"])
     duration = run.add_mutually_exclusive_group()

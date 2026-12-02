@@ -1,0 +1,58 @@
+{
+  "budget": 528,
+  "layouts": 2,
+  "held_out_layouts": 8,
+  "frames": 1040,
+  "seed": 3,
+  "runs": 10,
+  "methods": [
+    "RS",
+    "DE",
+    "PSO"
+  ],
+  "observations": [
+    "features",
+    "lidar5",
+    "lidar12",
+    "lidar25",
+    "lidar100"
+  ],
+  "gaps": [
+    100,
+    150,
+    200
+  ],
+  "controllers": 16,
+  "last_epoch": 32,
+  "experiments": [],
+  "focal_setting": [
+    "lidar25",
+    150
+  ],
+  "variants": {},
+  "optimizer_defaults": {
+    "RS": {},
+    "DE": {
+      "controllers": 16,
+      "differential_weight": 0.6,
+      "crossover": 0.8,
+      "mutation_base": "rand"
+    },
+    "PSO": {
+      "controllers": 16,
+      "inertia": 0.7,
+      "cognitive": 1.4,
+      "social": 1.4,
+      "speed_limit": 0.3,
+      "topology": "global"
+    }
+  },
+  "de_selection": "replace target on equal or higher reward",
+  "versions": {
+    "flappy-bird-gymnasium": "0.4.0",
+    "gymnasium": "1.4.0",
+    "numpy": "2.5.4",
+    "pygame": "2.6.1",
+    "ioh": "0.4.0"
+  }
+}
