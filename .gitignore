@@ -1,3 +1,8 @@
 .venv
 venv
 Assignment-Master-Brief.md
+
+__pycache__/
+*.pyc
+runs/
+.DS_Store
